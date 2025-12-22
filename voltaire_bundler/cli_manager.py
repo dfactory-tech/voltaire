@@ -52,7 +52,7 @@ class InitData:
     is_legacy_mode: bool
     conditional_rpc: ConditionalRpc | None
     flashbots_protect_node_urls: list[str] | None
-    bundle_interval: int
+    bundle_interval: float
     max_fee_per_gas_percentage_multiplier: int
     max_priority_fee_per_gas_percentage_multiplier: int
     is_metrics: bool
@@ -84,6 +84,11 @@ class InitData:
     p2p_canonical_mempool_id_06: MempoolId | None
     min_stake: int
     min_unstake_delay: int
+    oracle_account_address: Address | None
+    oracle_account_private_key: str | None
+    engine_address: Address | None
+    oracle_url: str | None
+    paymaster_address: Address | None
 
 
 def address(ep: str):
@@ -295,14 +300,14 @@ def initialize_argument_parser() -> ArgumentParser:
 
     parser.add_argument(
         "--bundle_interval",
-        type=int,
+        type=float,
         help=(
             "set the bundle interval in seconds for the auto bundle mode - "
             "set to zero for manual mode - defaults to 2 seconds"
         ),
         nargs="?",
         const=1,
-        default=_get_env_or_default("VOLTAIRE_BUNDLE_INTERVAL", 2, int),
+        default=_get_env_or_default("VOLTAIRE_BUNDLE_INTERVAL", 2, float),
     )
 
     parser.add_argument(
@@ -583,6 +588,51 @@ def initialize_argument_parser() -> ArgumentParser:
         type=unsigned_int,
         help="minimum unstake delay.",
         default=1,
+    )
+
+    parser.add_argument(
+        "--oracle_account_address",
+        type=address,
+        help="Oracle account address for automatic Oracle updates in bundles.",
+        nargs="?",
+        const=None,
+        default=_get_env_or_default("VOLTAIRE_ORACLE_ACCOUNT_ADDRESS", None, str),
+    )
+
+    parser.add_argument(
+        "--oracle_account_private_key",
+        type=str,
+        help="Oracle account private key for signing Oracle update userOps.",
+        nargs="?",
+        const=None,
+        default=_get_env_or_default("VOLTAIRE_ORACLE_ACCOUNT_PRIVATE_KEY", None, str),
+    )
+
+    parser.add_argument(
+        "--engine_address",
+        type=address,
+        help="Engine contract address to call for updates.",
+        nargs="?",
+        const=None,
+        default=_get_env_or_default("VOLTAIRE_ENGINE_ADDRESS", None, str),
+    )
+
+    parser.add_argument(
+        "--oracle_url",
+        type=str,
+        help="Oracle URL to fetch signatures from.",
+        nargs="?",
+        const=None,
+        default=_get_env_or_default("VOLTAIRE_ORACLE_URL", None, str),
+    )
+
+    parser.add_argument(
+        "--paymaster_address",
+        type=address,
+        help="Paymaster address to use for user operations.",
+        nargs="?",
+        const=None,
+        default=_get_env_or_default("VOLTAIRE_PAYMASTER_ADDRESS", None, str),
     )
     return parser
 
@@ -907,6 +957,11 @@ async def get_init_data(args: Namespace) -> InitData:
         args.p2p_canonical_mempool_id_06,
         args.min_stake,
         args.min_unstake_delay,
+        args.oracle_account_address,
+        args.oracle_account_private_key,
+        args.engine_address,
+        args.oracle_url,
+        args.paymaster_address,
     )
 
     if args.verbose:

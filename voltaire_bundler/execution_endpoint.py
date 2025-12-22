@@ -65,7 +65,7 @@ class ExecutionEndpoint(Endpoint):
         is_legacy_mode: bool,
         conditional_rpc: ConditionalRpc | None,
         flashbots_protect_node_urls: list[str] | None,
-        bundle_interval: int,
+        bundle_interval: float,
         max_fee_per_gas_percentage_multiplier: int,
         max_priority_fee_per_gas_percentage_multiplier: int,
         enforce_gas_price_tolerance: int,
@@ -81,7 +81,12 @@ class ExecutionEndpoint(Endpoint):
         reputation_blacklist: list[str],
         is_eip7702: bool,
         min_stake: int,
-        min_unstake_delay: int
+        min_unstake_delay: int,
+        oracle_account_address: Address | None = None,
+        oracle_account_private_key: str | None = None,
+        engine_address: Address | None = None,
+        oracle_url: str | None = None,
+        paymaster_address: Address | None = None,
     ):
         super().__init__("bundler_endpoint")
         self.ethereum_node_urls = ethereum_node_urls
@@ -178,6 +183,11 @@ class ExecutionEndpoint(Endpoint):
             flashbots_protect_node_urls,
             max_fee_per_gas_percentage_multiplier,
             max_priority_fee_per_gas_percentage_multiplier,
+            oracle_account_address,
+            oracle_account_private_key,
+            engine_address,
+            oracle_url,
+            paymaster_address,
         )
         self.peer_ids_to_cursor = dict()
         self.peer_ids_to_user_ops_hashes_queue = dict()
@@ -187,7 +197,7 @@ class ExecutionEndpoint(Endpoint):
 
         asyncio.ensure_future(self.execute_cron_job(is_debug, bundle_interval))
 
-    async def execute_cron_job(self, is_debug: bool, bundle_interval: int) -> None:
+    async def execute_cron_job(self, is_debug: bool, bundle_interval: float) -> None:
         if not self.disable_p2p:
             heartbeat_counter = 0
             heartbeat_interval = 0.1  # decisecond

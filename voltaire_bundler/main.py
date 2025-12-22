@@ -79,7 +79,12 @@ async def main(cmd_args=sys.argv[1:], loop=None) -> None:
             init_data.reputation_blacklist,
             init_data.is_eip7702,
             init_data.min_stake,
-            init_data.min_unstake_delay
+            init_data.min_unstake_delay,
+            init_data.oracle_account_address,
+            init_data.oracle_account_private_key,
+            init_data.engine_address,
+            init_data.oracle_url,
+            init_data.paymaster_address,
         )
         task_group.create_task(execution_endpoint.start_execution_endpoint())
 

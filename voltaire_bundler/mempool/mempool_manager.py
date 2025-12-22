@@ -826,7 +826,7 @@ class LocalMempoolManager():
                     "to": self.entrypoint,
                     "data": call_data,
                 },
-                block_number_hex,
+                "latest",
             ]
 
             result: Any = await send_rpc_request_to_eth_client(

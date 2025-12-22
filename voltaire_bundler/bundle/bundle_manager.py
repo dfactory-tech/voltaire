@@ -4,9 +4,11 @@ from datetime import datetime
 import logging
 import math
 from typing import Any, cast
+import aiohttp
 
 from eth_account import Account
 from eth_abi import encode
+from eth_utils import keccak
 
 from voltaire_bundler.cli_manager import ConditionalRpc
 from voltaire_bundler.user_operation.models import \
@@ -20,13 +22,14 @@ from voltaire_bundler.user_operation.user_operation_handler import \
         decode_failed_op_event, decode_failed_op_with_revert_event, \
         get_deposit_info, get_user_operation_logs_for_block_range
 from voltaire_bundler.user_operation.user_operation_v6 import UserOperationV6
-from voltaire_bundler.user_operation.user_operation_v7v8 import UserOperationV7V8
+from voltaire_bundler.user_operation.user_operation_v7v8 import UserOperationV7V8, get_user_operation_hash
 
 from voltaire_bundler.utils.eip7702 import create_and_sign_eip7702_raw_transaction
 from voltaire_bundler.utils.eth_client_utils import \
-    encode_handleops_calldata_v6, encode_handleops_calldata_v7v8, send_rpc_request_to_eth_client
+    encode_handleops_calldata_v6, encode_handleops_calldata_v7v8, send_rpc_request_to_eth_client, get_block_info
 
 from ..mempool.reputation_manager import ReputationManager
+import json
 
 
 class BundlerManager:
@@ -69,6 +72,11 @@ class BundlerManager:
         flashbots_protect_node_urls: list[str] | None,
         max_fee_per_gas_percentage_multiplier: int,
         max_priority_fee_per_gas_percentage_multiplier: int,
+        oracle_account_address: Address | None = None,
+        oracle_account_private_key: str | None = None,
+        engine_address: Address | None = None,
+        oracle_url: str | None = None,
+        paymaster_address: Address | None = None,
     ):
         self.local_mempool_manager_v6 = local_mempool_manager_v6
         self.local_mempool_manager_v7 = local_mempool_manager_v7
@@ -100,6 +108,161 @@ class BundlerManager:
 
         self.gas_price_percentage_multiplier = 100
         self.user_operations_to_ban = {}
+        
+        self.oracle_account_address = oracle_account_address
+        self.oracle_account_private_key = oracle_account_private_key
+        self.engine_address = engine_address
+        self.oracle_url = oracle_url
+        self.paymaster_address = paymaster_address
+
+    async def _get_additional_userop(
+        self,
+        entrypoint: Address,
+        highest_verified_at_block: int | None = None
+    ) -> UserOperationV6 | UserOperationV7V8 | None:
+        logging.info(f"Start get_additional_userop...")
+        if (self.oracle_account_address is None or 
+            self.oracle_account_private_key is None or 
+            self.engine_address is None):
+            return None
+        
+        try:
+            current_block_number_hex = "latest"
+            if highest_verified_at_block is not None:
+                current_block_number_hex = hex(highest_verified_at_block)
+            else:
+                block_info_result = await get_block_info(self.ethereum_node_urls, "latest")
+                current_block_number_hex = block_info_result[0]
+            
+            async with aiohttp.ClientSession() as session:
+                if self.oracle_url is None:
+                    return None
+                logging.info(f"Start fetch Oracle signatures...")
+                async with session.get(self.oracle_url) as response:
+                    if response.status != 200:
+                        logging.warning(f"Failed to fetch Oracle signatures: HTTP {response.status}")
+                        return None
+                    
+                    try:
+                        oraclum_sigs = await response.json()
+                    except Exception as e:
+                        response_text = await response.text()
+                        oraclum_sigs=json.loads(response_text)
+                    logging.info(f"oraclum_sigs: {oraclum_sigs}")
+
+                    if not oraclum_sigs or not isinstance(oraclum_sigs, list):
+                        logging.warning(f"Invalid Oracle signatures format: {type(oraclum_sigs)}")
+                        return None
+            
+            try:
+                oracle_sigs = []
+                for oracle_sig in oraclum_sigs:
+                    if not isinstance(oracle_sig, dict):
+                        logging.warning(f"Invalid Oracle signature format: {type(oracle_sig)}")
+                        continue
+                    
+                    try:
+                        oracle_sigs.append((
+                            bytes.fromhex(oracle_sig['symbolId'][2:]),
+                            int(oracle_sig['timestamp']),
+                            int(oracle_sig['value']),
+                            int(oracle_sig['v'], 16),
+                            bytes.fromhex(oracle_sig['r'][2:]),
+                            bytes.fromhex(oracle_sig['s'][2:])
+                        ))
+                    except (KeyError, ValueError, TypeError) as parse_error:
+                        logging.warning(f"Failed to parse Oracle signature: {parse_error}. Signature: {oracle_sig}")
+                        continue
+                
+                if not oracle_sigs:
+                    logging.warning("No valid Oracle signatures found after parsing")
+                    return None
+            except Exception as parse_error:
+                logging.error(f"Failed to parse Oracle signatures: {parse_error}", exc_info=True)
+                return None
+            
+            update_oracles_selector = keccak(b"updateOracles((bytes32,uint256,int256,uint8,bytes32,bytes32)[])")[:4]
+            update_oracles_data = encode(
+                ['(bytes32,uint256,int256,uint8,bytes32,bytes32)[]'],
+                [oracle_sigs],
+            )
+            update_oracles_calldata = update_oracles_selector + update_oracles_data
+            
+            execute_selector = keccak(b"execute(address,uint256,bytes)")[:4]
+            execute_calldata = execute_selector + encode(
+                ["address", "uint256", "bytes"],
+                [
+                    self.engine_address,
+                    0,
+                    update_oracles_calldata
+                ]
+            )
+            
+            get_nonce_calldata = encode(
+                ["address", "uint192"],
+                [self.oracle_account_address, 0]
+            )
+            get_nonce_selector = keccak(b"getNonce(address,uint192)")[:4]
+            try:
+                nonce_result = await send_rpc_request_to_eth_client(
+                    self.ethereum_node_urls,
+                    "eth_call",
+                    [{
+                        "to": entrypoint,
+                        "data": "0x" + (get_nonce_selector + get_nonce_calldata).hex()
+                    }, "latest"],
+                    None, "result"
+                )
+                if "result" not in nonce_result:
+                    logging.error(f"Failed to get nonce: {nonce_result}")
+                    return None
+                nonce = int(nonce_result["result"], 16)
+            except Exception as nonce_error:
+                logging.error(
+                    f"Failed to get nonce for Oracle account {self.oracle_account_address}: {nonce_error}",
+                    exc_info=True
+                )
+                return None
+            
+            if self.paymaster_address is None:
+                return None
+            userop_dict = {
+                "sender": self.oracle_account_address,
+                "nonce": hex(nonce),
+                "factory": None,
+                "factoryData": None,
+                "callData": "0x" + execute_calldata.hex(),
+                "callGasLimit": hex(1000000),
+                "verificationGasLimit": hex(200000),
+                "preVerificationGas": hex(200000),
+                "maxFeePerGas": hex(20000000000),
+                "maxPriorityFeePerGas": hex(1000000000),
+                "paymaster": self.paymaster_address,
+                "paymasterVerificationGasLimit": hex(100000),
+                "paymasterPostOpGasLimit": hex(100000),
+                "paymasterData": "0x",
+                "signature": "0x",
+                "eip7702Auth": None
+            }
+            
+            userop = UserOperationV7V8(userop_dict)
+            
+            userop_list = userop.to_list()
+            userop_hash = get_user_operation_hash(
+                userop_list, entrypoint, self.chain_id
+            )
+            hash_bytes = bytes.fromhex(userop_hash[2:])
+            sig_obj = Account._sign_hash(hash_bytes, private_key=self.oracle_account_private_key)
+            userop.signature = sig_obj.signature
+            userop.user_operation_hash = userop_hash
+            userop.validated_at_block_hex = current_block_number_hex
+            
+            logging.info(f"Created Oracle update userOp with nonce {nonce}, hash: {userop_hash}, validated_at_block: {current_block_number_hex}")
+            return userop
+            
+        except Exception as e:
+            logging.error(f"Failed to create additional userOp: {e}", exc_info=True)
+            return None
 
     async def send_next_bundle(self) -> None:
         await self.update_send_queue_and_monitor_queue()
@@ -222,6 +385,16 @@ class BundlerManager:
         num_of_user_operations = len(user_operations)
         if num_of_user_operations == 0:
             return
+
+        additional_userop = await self._get_additional_userop(
+            entrypoint, highest_verified_at_block
+        )
+        if additional_userop is not None:
+            user_operations.insert(0, additional_userop)
+            logging.info("Added additional userOp to bundle")
+        logging.info(user_operations)
+        
+        num_of_user_operations = len(user_operations)
         logging.info(
             f"Sending bundle with {num_of_user_operations} user operations"
         )
