@@ -1,5 +1,6 @@
 import os
 from enum import Enum
+import getpass
 import logging
 import re
 import socket
@@ -13,6 +14,7 @@ import aiohttp
 from voltaire_bundler.mempool.mempool_info import DEFAULT_MEMPOOL_INFO
 from voltaire_bundler.utils.eth_client_utils import \
     send_rpc_request_to_eth_client_no_retry
+from voltaire_bundler.utils.encryption import decrypt
 
 from .typing import Address, MempoolId
 from .utils.import_key import (import_bundler_account,
@@ -126,6 +128,47 @@ def _get_env_or_default(env_var, default, value_type):
     return default
 
 
+def _normalize_private_key(private_key: str) -> str:
+    normalized = private_key.strip()
+    if re.fullmatch(r"0x[0-9a-fA-F]{64}", normalized):
+        return normalized
+    if re.fullmatch(r"[0-9a-fA-F]{64}", normalized):
+        return "0x" + normalized
+    raise ValueError("invalid private key format")
+
+
+def _parse_encrypted_private_key(
+    value: str,
+    encrypted_text_password: str,
+    arg_name: str,
+) -> str:
+    try:
+        decrypted_value = decrypt(value, encrypted_text_password)
+    except Exception as decrypt_error:
+        raise ValueError(f"failed to decrypt {arg_name}: {decrypt_error}") from decrypt_error
+
+    try:
+        return _normalize_private_key(decrypted_value)
+    except ValueError as pk_error:
+        raise ValueError(
+            f"decrypted {arg_name} is not a valid private key"
+        ) from pk_error
+
+
+def _read_encrypted_text_from_file(file_path: str, arg_name: str) -> str:
+    try:
+        with open(file_path, "r", encoding="utf-8") as file:
+            encrypted_text = file.read().strip()
+    except Exception as read_error:
+        raise ValueError(
+            f"failed to read {arg_name} file '{file_path}': {read_error}"
+        ) from read_error
+
+    if not encrypted_text:
+        raise ValueError(f"{arg_name} file '{file_path}' is empty")
+    return encrypted_text
+
+
 def initialize_argument_parser() -> ArgumentParser:
     parser = ArgumentParser(
         prog="Voltaire",
@@ -139,11 +182,11 @@ def initialize_argument_parser() -> ArgumentParser:
     group = parser.add_mutually_exclusive_group(required=False)
 
     group.add_argument(
-        "--bundler_secret",
+        "--encrypted_bundler_secret_file_path",
         type=str,
-        help="Bundler private key",
+        help="Bundler encrypted private key text file path",
         nargs="?",
-        default=_get_env_or_default("VOLTAIRE_BUNDLER_SECRET", None, str),
+        default=_get_env_or_default("VOLTAIRE_ENCRYPTED_BUNDLER_SECRET_FILE_PATH", None, str),
     )
 
     group.add_argument(
@@ -600,12 +643,12 @@ def initialize_argument_parser() -> ArgumentParser:
     )
 
     parser.add_argument(
-        "--oracle_account_private_key",
+        "--encrypted_oracle_account_private_key_file_path",
         type=str,
-        help="Oracle account private key for signing Oracle update userOps.",
+        help="Oracle account encrypted private key text file path for signing Oracle update userOps.",
         nargs="?",
         const=None,
-        default=_get_env_or_default("VOLTAIRE_ORACLE_ACCOUNT_PRIVATE_KEY", None, str),
+        default=_get_env_or_default("VOLTAIRE_ENCRYPTED_ORACLE_ACCOUNT_PRIVATE_KEY_FILE_PATH", None, str),
     )
 
     parser.add_argument(
@@ -641,10 +684,10 @@ async def parse_args(cmd_args: [str]) -> InitData:
     argument_parser: ArgumentParser = initialize_argument_parser()
     args = argument_parser.parse_args(cmd_args)
     # Required mutually exclusive arguments
-    if not args.bundler_secret and not args.keystore_file_path:
-        argument_parser.error("You must specify either --bundler_secret or --keystore_file_path, or set VOLTAIRE_BUNDLER_SECRET or VOLTAIRE_KEYSTORE_FILE_PATH environment variables.")
-    if args.bundler_secret and args.keystore_file_path:
-        argument_parser.error("You can only specify either --bundler_secret or --keystore_file_path but not both at the same time")
+    if not args.encrypted_bundler_secret_file_path and not args.keystore_file_path:
+        argument_parser.error("You must specify either --encrypted_bundler_secret_file_path or --keystore_file_path, or set VOLTAIRE_ENCRYPTED_BUNDLER_SECRET_FILE_PATH or VOLTAIRE_KEYSTORE_FILE_PATH environment variables.")
+    if args.encrypted_bundler_secret_file_path and args.keystore_file_path:
+        argument_parser.error("You can only specify either --encrypted_bundler_secret_file_path or --keystore_file_path but not both at the same time")
     # Non-required mutually exclusive arguments
     if args.conditional_rpc and args.flashbots_protect_node_url:
         argument_parser.error("You can only specify either --conditional_rpc or --flashbots_protect_node_url but not both at the same time")
@@ -654,6 +697,55 @@ async def parse_args(cmd_args: [str]) -> InitData:
         argument_parser.error("You can only specify either --ethereum_node_debug_trace_call_url or --unsafe but not both at the same time")
     if args.legacy_mode and args.eip7702:
         argument_parser.error("You can only specify either --is_legacy_mode or --eip7702 but not both at the same time")
+
+    encrypted_text_password: str | None = None
+
+    def get_encrypted_text_password() -> str:
+        nonlocal encrypted_text_password
+        if encrypted_text_password is None:
+            encrypted_text_password = os.getenv("VOLTAIRE_ENCRYPTED_TEXT_PASSWORD")
+            if encrypted_text_password is None:
+                if not sys.stdin.isatty():
+                    argument_parser.error(
+                        "Missing VOLTAIRE_ENCRYPTED_TEXT_PASSWORD for non-interactive mode."
+                    )
+                encrypted_text_password = getpass.getpass(
+                    "Input encrypted text password: "
+                )
+        return encrypted_text_password
+
+    if args.encrypted_bundler_secret_file_path is not None:
+        try:
+            bundler_encrypted_text = _read_encrypted_text_from_file(
+                args.encrypted_bundler_secret_file_path,
+                "--encrypted_bundler_secret_file_path",
+            )
+            args.bundler_secret = _parse_encrypted_private_key(
+                bundler_encrypted_text,
+                get_encrypted_text_password(),
+                "--encrypted_bundler_secret_file_path",
+            )
+        except ValueError as parse_error:
+            argument_parser.error(str(parse_error))
+        except Exception as parse_error:
+            argument_parser.error(str(parse_error))
+
+    if args.encrypted_oracle_account_private_key_file_path is not None:
+        try:
+            oracle_encrypted_text = _read_encrypted_text_from_file(
+                args.encrypted_oracle_account_private_key_file_path,
+                "--encrypted_oracle_account_private_key_file_path",
+            )
+            args.oracle_account_private_key = _parse_encrypted_private_key(
+                oracle_encrypted_text,
+                get_encrypted_text_password(),
+                "--encrypted_oracle_account_private_key_file_path",
+            )
+        except ValueError as parse_error:
+            argument_parser.error(str(parse_error))
+        except Exception as parse_error:
+            argument_parser.error(str(parse_error))
+
     init_data = await get_init_data(args)
     return init_data
 

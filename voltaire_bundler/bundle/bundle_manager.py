@@ -134,7 +134,8 @@ class BundlerManager:
                 block_info_result = await get_block_info(self.ethereum_node_urls, "latest")
                 current_block_number_hex = block_info_result[0]
             
-            async with aiohttp.ClientSession() as session:
+            timeout = aiohttp.ClientTimeout(total=5)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 if self.oracle_url is None:
                     return None
                 logging.info(f"Start fetch Oracle signatures...")
@@ -392,7 +393,7 @@ class BundlerManager:
         if additional_userop is not None:
             user_operations.insert(0, additional_userop)
             logging.info("Added additional userOp to bundle")
-        logging.info(user_operations)
+        logging.debug(user_operations)
         
         num_of_user_operations = len(user_operations)
         logging.info(
