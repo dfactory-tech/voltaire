@@ -829,7 +829,7 @@ class LocalMempoolManager():
                     "to": self.entrypoint,
                     "data": call_data,
                 },
-                "latest",
+                "latest", # 'header not found' error fix: use latest block number
             ]
 
             result: Any = await send_rpc_request_to_eth_client(
