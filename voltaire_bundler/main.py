@@ -85,6 +85,8 @@ async def main(cmd_args=sys.argv[1:], loop=None) -> None:
             init_data.engine_address,
             init_data.oracle_url,
             init_data.paymaster_address,
+            init_data.oracle_call_gas_limit,
+            init_data.oracle_max_fee_per_gas,
         )
         task_group.create_task(execution_endpoint.start_execution_endpoint())
 

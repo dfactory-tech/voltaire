@@ -91,6 +91,8 @@ class InitData:
     engine_address: Address | None
     oracle_url: str | None
     paymaster_address: Address | None
+    oracle_call_gas_limit: int
+    oracle_max_fee_per_gas: int
 
 
 def address(ep: str):
@@ -677,6 +679,20 @@ def initialize_argument_parser() -> ArgumentParser:
         const=None,
         default=_get_env_or_default("VOLTAIRE_PAYMASTER_ADDRESS", None, str),
     )
+
+    parser.add_argument(
+        "--oracle_call_gas_limit",
+        type=int,
+        help="Gas limit for the oracle update UserOp callData execution (default: 1000000)",
+        default=_get_env_or_default("VOLTAIRE_ORACLE_CALL_GAS_LIMIT", 1000000, int),
+    )
+
+    parser.add_argument(
+        "--oracle_max_fee_per_gas",
+        type=int,
+        help="Max fee per gas for oracle UserOp in wei (default: 20000000000)",
+        default=_get_env_or_default("VOLTAIRE_ORACLE_MAX_FEE_PER_GAS", 20000000000, int),
+    )
     return parser
 
 
@@ -1054,6 +1070,8 @@ async def get_init_data(args: Namespace) -> InitData:
         args.engine_address,
         args.oracle_url,
         args.paymaster_address,
+        args.oracle_call_gas_limit,
+        args.oracle_max_fee_per_gas,
     )
 
     if args.verbose:
