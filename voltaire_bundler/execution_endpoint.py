@@ -87,6 +87,8 @@ class ExecutionEndpoint(Endpoint):
         engine_address: Address | None = None,
         oracle_url: str | None = None,
         paymaster_address: Address | None = None,
+        oracle_call_gas_limit: int = 1000000,
+        oracle_max_fee_per_gas: int = 20000000000,
     ):
         super().__init__("bundler_endpoint")
         self.ethereum_node_urls = ethereum_node_urls
@@ -188,6 +190,8 @@ class ExecutionEndpoint(Endpoint):
             engine_address,
             oracle_url,
             paymaster_address,
+            oracle_call_gas_limit,
+            oracle_max_fee_per_gas,
         )
         self.peer_ids_to_cursor = dict()
         self.peer_ids_to_user_ops_hashes_queue = dict()

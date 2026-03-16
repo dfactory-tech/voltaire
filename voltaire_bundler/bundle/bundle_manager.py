@@ -77,6 +77,8 @@ class BundlerManager:
         engine_address: Address | None = None,
         oracle_url: str | None = None,
         paymaster_address: Address | None = None,
+        oracle_call_gas_limit: int = 1000000,
+        oracle_max_fee_per_gas: int = 20000000000,
     ):
         self.local_mempool_manager_v6 = local_mempool_manager_v6
         self.local_mempool_manager_v7 = local_mempool_manager_v7
@@ -114,6 +116,8 @@ class BundlerManager:
         self.engine_address = engine_address
         self.oracle_url = oracle_url
         self.paymaster_address = paymaster_address
+        self.oracle_call_gas_limit = oracle_call_gas_limit
+        self.oracle_max_fee_per_gas = oracle_max_fee_per_gas
 
     async def _get_additional_userop(
         self,
@@ -123,7 +127,9 @@ class BundlerManager:
         logging.info(f"Start get_additional_userop...")
         if (self.oracle_account_address is None or 
             self.oracle_account_private_key is None or 
-            self.engine_address is None):
+            self.engine_address is None or
+            self.oracle_url is None or
+            self.paymaster_address is None):
             return None
         
         try:
@@ -136,19 +142,13 @@ class BundlerManager:
             
             timeout = aiohttp.ClientTimeout(total=5)
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                if self.oracle_url is None:
-                    return None
                 logging.info(f"Start fetch Oracle signatures...")
                 async with session.get(self.oracle_url) as response:
                     if response.status != 200:
                         logging.warning(f"Failed to fetch Oracle signatures: HTTP {response.status}")
                         return None
                     
-                    try:
-                        oraclum_sigs = await response.json()
-                    except Exception as e:
-                        response_text = await response.text()
-                        oraclum_sigs=json.loads(response_text)
+                    oraclum_sigs = await response.json(content_type=None)
                     logging.info(f"oraclum_sigs: {oraclum_sigs}")
 
                     if not oraclum_sigs or not isinstance(oraclum_sigs, list):
@@ -225,18 +225,16 @@ class BundlerManager:
                 )
                 return None
             
-            if self.paymaster_address is None:
-                return None
             userop_dict = {
                 "sender": self.oracle_account_address,
                 "nonce": hex(nonce),
                 "factory": None,
                 "factoryData": None,
                 "callData": "0x" + execute_calldata.hex(),
-                "callGasLimit": hex(1000000),
+                "callGasLimit": hex(self.oracle_call_gas_limit),
                 "verificationGasLimit": hex(200000),
                 "preVerificationGas": hex(200000),
-                "maxFeePerGas": hex(20000000000),
+                "maxFeePerGas": hex(self.oracle_max_fee_per_gas),
                 "maxPriorityFeePerGas": hex(1000000000),
                 "paymaster": self.paymaster_address,
                 "paymasterVerificationGasLimit": hex(100000),
@@ -253,7 +251,7 @@ class BundlerManager:
                 userop_list, entrypoint, self.chain_id
             )
             hash_bytes = bytes.fromhex(userop_hash[2:])
-            sig_obj = Account._sign_hash(hash_bytes, private_key=self.oracle_account_private_key)
+            sig_obj = Account.unsafe_sign_hash(hash_bytes, private_key=self.oracle_account_private_key)
             userop.signature = sig_obj.signature
             userop.user_operation_hash = userop_hash
             userop.validated_at_block_hex = current_block_number_hex
