@@ -5,6 +5,9 @@ import math
 import os
 from typing import Any, Optional, cast
 
+from eth_abi import encode
+import voltaire_bundler
+
 from voltaire_bundler.bundle.exceptions import \
     ExecutionException, OtherJsonRpcErrorCode, OtherJsonRpcErrorException, \
     UserOpFoundException, UserOpReceiptFoundException, ValidationException, ValidationExceptionCode
@@ -12,8 +15,9 @@ from voltaire_bundler.cli_manager import ConditionalRpc
 from voltaire_bundler.event_bus_manager.endpoint import Client, Endpoint
 from voltaire_bundler.mempool.mempool_manager import encode_address, encode_uint256
 from voltaire_bundler.typing import Address
+from voltaire_bundler.user_operation.models import FailedOp, FailedOpWithRevert
 from voltaire_bundler.user_operation.user_operation_handler import \
-        get_deposit_info
+         get_deposit_info, decode_failed_op_event, decode_failed_op_with_revert_event
 from voltaire_bundler.user_operation.user_operation_v6 import \
         UserOperationV6
 from voltaire_bundler.user_operation.user_operation_v7v8 import \
@@ -26,7 +30,10 @@ from voltaire_bundler.user_operation.user_operation_handler_v7v8 import \
     UserOperationHandlerV7V8
 from voltaire_bundler.user_operation.user_operation_handler import \
     fell_user_operation_optional_parameters_for_estimateUserOperationGas
-from voltaire_bundler.utils.eth_client_utils import get_block_info, send_rpc_request_to_eth_client
+from voltaire_bundler.utils.eth_client_utils import (
+    get_block_info,
+    send_rpc_request_to_eth_client,
+)
 
 from .bundle.bundle_manager import BundlerManager
 from .mempool.mempool_manager_v6 import LocalMempoolManagerV6
@@ -40,6 +47,8 @@ user_operation_receipt_cache: dict[str, dict] = {}
 
 class ExecutionEndpoint(Endpoint):
     ethereum_node_urls: list[str]
+    ethereum_node_debug_trace_call_urls: list[str]
+    bundler_collector_tracer: str
     bundle_manager: BundlerManager
     user_operation_handler_v6: Optional[UserOperationHandlerV6]
     user_operation_handler_v7v8: UserOperationHandlerV7V8
@@ -87,11 +96,18 @@ class ExecutionEndpoint(Endpoint):
         engine_address: Address | None = None,
         oracle_url: str | None = None,
         paymaster_address: Address | None = None,
-        oracle_call_gas_limit: int = 1000000,
-        oracle_max_fee_per_gas: int = 20000000000,
+        inno_engine_address: Address | None = None,
+        inno_oracle_url: str | None = None,
     ):
         super().__init__("bundler_endpoint")
         self.ethereum_node_urls = ethereum_node_urls
+        self.ethereum_node_debug_trace_call_urls = ethereum_node_debug_trace_call_urls
+        package_directory = os.path.dirname(os.path.abspath(voltaire_bundler.__file__))
+        bundler_collector_tracer_file = os.path.join(
+            package_directory, "validation", "BundlerCollectorTracer.js"
+        )
+        with open(bundler_collector_tracer_file, encoding="utf-8") as keyfile:
+            self.bundler_collector_tracer = keyfile.read()
         self.chain_id = chain_id
 
         self.user_operation_handler_v7v8 = UserOperationHandlerV7V8(
@@ -190,8 +206,8 @@ class ExecutionEndpoint(Endpoint):
             engine_address,
             oracle_url,
             paymaster_address,
-            oracle_call_gas_limit,
-            oracle_max_fee_per_gas,
+            inno_engine_address,
+            inno_oracle_url,
         )
         self.peer_ids_to_cursor = dict()
         self.peer_ids_to_user_ops_hashes_queue = dict()
@@ -451,7 +467,7 @@ class ExecutionEndpoint(Endpoint):
                 "Unsupported entrypoint",
             )
 
-        MAX_GAS_PER_USER_OPERATION = 15_000_000
+        MAX_GAS_PER_USER_OPERATION = 70_000_000
         max_gas = user_operation.get_max_gas_without_pre_verification_gas()
         if max_gas > MAX_GAS_PER_USER_OPERATION:
             raise ValidationException(
@@ -488,6 +504,102 @@ class ExecutionEndpoint(Endpoint):
             )
 
         return user_operation_hash
+
+    async def _event_rpc_sendUserOperationAtomic(self, req_arguments: list) -> dict[str, Any]:
+        useroperation_arg = req_arguments[0]
+        input_entrypoint: Address = req_arguments[1]
+        if isinstance(input_entrypoint, str):
+            input_entrypoint = Address(input_entrypoint.lower())
+        else:
+            raise ValidationException(
+                ValidationExceptionCode.InvalidFields,
+                "Invalid entrypoint",
+            )
+        if (
+            "eip7702Auth" in useroperation_arg and
+            useroperation_arg["eip7702Auth"] is not None and
+            (
+                not self.is_eip7702 or
+                input_entrypoint == LocalMempoolManagerV6.entrypoint_lowercase
+            )
+        ):
+            raise ValidationException(
+                ValidationExceptionCode.InvalidFields,
+                "EIP-7702 tuples are not supported",
+            )
+        if input_entrypoint == LocalMempoolManagerV8.entrypoint_lowercase:
+            user_operation = UserOperationV7V8(useroperation_arg)
+            local_mempool = self.local_mempool_manager_v8
+        elif input_entrypoint == LocalMempoolManagerV7.entrypoint_lowercase:
+            user_operation = UserOperationV7V8(useroperation_arg)
+            local_mempool = self.local_mempool_manager_v7
+        elif (input_entrypoint == LocalMempoolManagerV6.entrypoint_lowercase and
+                self.local_mempool_manager_v6 is not None):
+            user_operation = UserOperationV6(useroperation_arg)
+            local_mempool = self.local_mempool_manager_v6
+        else:
+            raise ValidationException(
+                ValidationExceptionCode.InvalidFields,
+                "Unsupported entrypoint",
+            )
+
+        MAX_GAS_PER_USER_OPERATION = 70_000_000
+        max_gas = user_operation.get_max_gas_without_pre_verification_gas()
+        if max_gas > MAX_GAS_PER_USER_OPERATION:
+            raise ValidationException(
+                ValidationExceptionCode.InvalidFields,
+                f"UserOperation max gas {max_gas} "
+                f"is larger than {MAX_GAS_PER_USER_OPERATION}",
+            )
+
+        (user_operation_hash, verified_at_block_hash, valid_mempools) = (
+            await local_mempool.add_user_operation(user_operation)
+        )
+        if not self.disable_p2p:
+            if (input_entrypoint == LocalMempoolManagerV6.entrypoint_lowercase):
+                user_operation_json = user_operation.get_user_operation_json()
+            else:
+                user_operation_json = cast(
+                    dict[str, Address | str | dict[str, str] | None],
+                    user_operation.get_user_operation_json()
+                )
+                eip7702_auth = user_operation.eip7702_auth
+                user_operation_json["eip7702Auth"] = None if eip7702_auth is None else {
+                    "chainId": encode_uint256(int(eip7702_auth["chainId"], 16)),
+                    "address": encode_address(eip7702_auth["address"]),
+                    "nonce": encode_uint256(int(eip7702_auth["nonce"], 16)),
+                    "yParity": encode_uint256(int(eip7702_auth["yParity"], 16)),
+                    "r": encode_uint256(int(eip7702_auth["r"], 16)),
+                    "s": encode_uint256(int(eip7702_auth["s"], 16)),
+                }
+            local_mempool.queue_verified_useroperation_to_gossip_publish(
+                user_operation_json,
+                verified_at_block_hash,
+                user_operation.validated_at_block_hex,
+                valid_mempools,
+            )
+
+        highest_verified_at_block = (
+            int(user_operation.validated_at_block_hex, 16)
+            if user_operation.validated_at_block_hex is not None else 0
+        )
+        # This endpoint sends immediately. Remove it from local mempool first,
+        # so the periodic bundling loop doesn't pick and send it again.
+        local_mempool.remove_user_operation_by_hash(
+            user_operation.sender_address,
+            user_operation_hash,
+        )
+        bundle_result = await self.bundle_manager.send_bundle(
+            [user_operation],
+            local_mempool,
+            highest_verified_at_block,
+            strict_bundle_atomic=True,
+        )
+        return {
+            "userOpHash": user_operation_hash,
+            "transactionHash": bundle_result.get("transactionHash"),
+            "executionLogs": bundle_result.get("executionLogs", []),
+        }
 
     async def _event_rpc_getUserOperationByHash(
             self, req_arguments: list) -> dict | None:
@@ -838,6 +950,278 @@ class ExecutionEndpoint(Endpoint):
         mode = req_arguments[0]
         # bundling is set to manual by using the --debug flag
         return "OK"
+    
+    async def _event_eth_simulateBundle(
+        self, req_arguments: list
+    ) -> dict[str, Any]:
+        user_operation_arg = req_arguments[0]
+        input_entrypoint: Address | str = req_arguments[1]
+        include_additional_op: bool = req_arguments[2]
+        highest_verified_at_block_req: int | None = req_arguments[3]
+
+        if isinstance(input_entrypoint, str):
+            input_entrypoint = Address(input_entrypoint.lower())
+        else:
+            raise ValidationException(
+                ValidationExceptionCode.InvalidFields,
+                "Invalid entrypoint",
+            )
+
+        if highest_verified_at_block_req is None:
+            latest_block_number_hex, _, _, _, _latest_block_hash = (
+                await get_block_info(self.ethereum_node_urls)
+            )
+            latest_block_number = int(latest_block_number_hex, 16)
+            # proxy "minBlock" must be strictly lower than the current block for success path.
+            highest_verified_at_block = max(0, latest_block_number - 1)
+        else:
+            highest_verified_at_block = int(highest_verified_at_block_req)
+
+        # Parse the provided user operation and choose the correct entrypoint/version.
+        if (
+            input_entrypoint == LocalMempoolManagerV7.entrypoint_lowercase
+            or input_entrypoint == LocalMempoolManagerV8.entrypoint_lowercase
+        ):
+            entrypoint = (
+                LocalMempoolManagerV8.entrypoint
+                if input_entrypoint == LocalMempoolManagerV8.entrypoint_lowercase
+                else LocalMempoolManagerV7.entrypoint
+            )
+            user_operation_with_optional_params = (
+                fell_user_operation_optional_parameters_for_estimateUserOperationGas(
+                    user_operation_arg
+                )
+            )
+            user_operation = UserOperationV7V8(user_operation_with_optional_params)
+            user_operations: list[UserOperationV7V8] = [user_operation]
+        elif (
+            input_entrypoint == LocalMempoolManagerV6.entrypoint_lowercase
+            and self.local_mempool_manager_v6 is not None
+        ):
+            entrypoint = LocalMempoolManagerV6.entrypoint
+            user_operation_with_optional_params = (
+                fell_user_operation_optional_parameters_for_estimateUserOperationGas(
+                    user_operation_arg
+                )
+            )
+            user_operation = UserOperationV6(user_operation_with_optional_params)
+            user_operations = [user_operation]
+        else:
+            raise ValidationException(
+                ValidationExceptionCode.InvalidFields,
+                "Unsupported entrypoint",
+            )
+        
+        logging.debug(user_operations)
+
+        additional_op_included = False
+        if include_additional_op:
+            additional_userop = await self.bundle_manager._get_additional_userop(
+                entrypoint, highest_verified_at_block, user_operations
+            )
+            if additional_userop is not None:
+                user_operations.insert(0, additional_userop)
+                additional_op_included = True
+
+        user_operation_hashes = [
+            op.user_operation_hash for op in user_operations
+            if hasattr(op, "user_operation_hash")
+        ]
+        failed_op: dict[str, Any] | None = None
+
+        # Build handleOps calldata from the entire ops array (including additional op).
+        if entrypoint == LocalMempoolManagerV8.entrypoint or entrypoint == LocalMempoolManagerV7.entrypoint:
+            user_operations_list = []
+            auth_list = []
+            for op in user_operations:
+                user_operations_list.append(op.to_list())
+                if getattr(op, "eip7702_auth", None) is not None:
+                    auth_list.append(op.eip7702_auth)
+            logging.info(user_operations_list)
+
+            # handleOps(UserOperation[] ops, address beneficiary) selector: 0x765e827f
+            function_selector = "0x765e827f"
+            params = encode(
+                [
+                    "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)[]",
+                    "address",
+                ],
+                [user_operations_list, self.bundle_manager.bundler_address],
+            )
+            call_data = function_selector + params.hex()
+        else:
+            user_operations_list = []
+            for op in user_operations:
+                user_operations_list.append(op.to_list())
+
+            # handleOps(UserOperation[] ops, address beneficiary) selector: 0x1fad948c
+            function_selector = "0x1fad948c"
+            params = encode(
+                [
+                    "(address,uint256,bytes,bytes,uint256,uint256,uint256,uint256,uint256,bytes,bytes)[]",
+                    "address",
+                ],
+                [user_operations_list, self.bundle_manager.bundler_address],
+            )
+            call_data = function_selector + params.hex()
+            auth_list = []
+
+        # EntryPoint proxy bytecode used for eth_call simulation.
+        entrypoint_proxy_bytecode = (
+            "0x60806040527f"
+            + encode(["uint256"], [highest_verified_at_block]).hex()
+            + "4311610066576040517f08c379a000000000000000000000000000000000000000000000000000000000815260040161005d90610119565b60405180910390fd5b5f54365f5f375f5f365f5f73"
+            + entrypoint[2:]
+            + "5af13d5f5f3e80610095573d5ffd5b3d5ff35b5f82825260208201905092915050565b7f63757272656e7420626c6f636b206e756d626572206973206e6f7420686967685f8201527f6572207468616e206d696e426c6f636b00000000000000000000000000000000602082015250565b5f610103603083610099565b915061010e826100a9565b604082019050919050565b5f6020820190508181035f830152610130816100f7565b905091905056fea2646970667358221220fdaf8cdf14134724b4c557e94fe297425c83ef6bba7e4741a52b5f093f2324b464736f6c634300081b0033"
+        )
+
+        params: dict[str, Any] = {
+            "from": self.bundle_manager.bundler_address,
+            "to": "0x0000000000000000000000000000000000000000",
+            "data": call_data,
+        }
+        if len(auth_list) > 0:
+            params["authorizationList"] = auth_list
+
+        result = await send_rpc_request_to_eth_client(
+            self.ethereum_node_urls,
+            "eth_call",
+            [
+                params,
+                "pending",
+                {
+                    "0x0000000000000000000000000000000000000000": {
+                        "code": entrypoint_proxy_bytecode
+                    }
+                },
+            ],
+        )
+
+        logging.debug(result)
+
+        if "result" in result:
+            # eth_call only returns returndata; LOG opcodes require debug_traceCall + tracer.
+            # Many nodes do not support debug_traceCall at "pending"; use "latest" for trace only.
+            execution_logs: list[dict[str, Any]] | None = None
+            trace_error: str | None = None
+            trace_timeout = "300s"
+            trace_block_tag = "latest"
+            trace_options = {
+                "tracer": self.bundler_collector_tracer,
+                "timeout": trace_timeout,
+                "stateOverrides": {
+                    "0x0000000000000000000000000000000000000000": {
+                        "code": entrypoint_proxy_bytecode
+                    }
+                },
+            }
+            trace_params = [params, trace_block_tag, trace_options]
+            trace_res: Any = await send_rpc_request_to_eth_client(
+                self.ethereum_node_debug_trace_call_urls,
+                "debug_traceCall",
+                trace_params,
+            )
+            if "result" in trace_res and trace_res["result"] is not None:
+                tr = trace_res["result"]
+                # logging.debug(f"{tr}")
+                if isinstance(tr, dict) and "logs" in tr:
+                    execution_logs = tr["logs"]
+                else:
+                    trace_error = "debug_traceCall result has no logs field"
+            elif "error" in trace_res:
+                err = trace_res["error"]
+                if isinstance(err, dict) and "message" in err:
+                    trace_error = str(err["message"])
+                else:
+                    trace_error = str(err)
+
+            return {
+                "success": True,
+                "includeAdditionalOp": include_additional_op,
+                "additionalOpIncluded": additional_op_included,
+                "entrypoint": str(entrypoint),
+                "userOperationHashes": user_operation_hashes,
+                "callData": call_data,
+                "ethCallResult": result["result"],
+                "ethCallBlockTag": "pending",
+                "traceBlockTag": trace_block_tag,
+                "executionLogs": execution_logs,
+                "traceError": trace_error,
+            }
+
+        error_obj = result.get("error", {})
+        error_message = error_obj.get("message")
+        error_data = error_obj.get("data")
+
+        parse_error: dict[str, Any] = {
+            "kind": "UnknownError",
+            "reason": error_message,
+        }
+
+        if isinstance(error_data, str) and error_data.startswith("0x") and len(error_data) >= 10:
+            selector = error_data[:10]
+            error_params = error_data[10:]
+
+            if selector == FailedOp.SELECTOR:
+                try:
+                    operation_index, reason = decode_failed_op_event(error_params)
+                    parse_error = {
+                        "kind": "FailedOp",
+                        "operationIndex": operation_index,
+                        "reason": reason,
+                    }
+                except Exception as decode_err:
+                    parse_error = {
+                        "kind": "FailedOp",
+                        "reason": error_message,
+                        "decodeError": str(decode_err),
+                        "data": error_data,
+                    }
+            elif selector == FailedOpWithRevert.SELECTOR:
+                try:
+                    operation_index, reason, inner = decode_failed_op_with_revert_event(
+                        error_params
+                    )
+                    parse_error = {
+                        "kind": "FailedOpWithRevert",
+                        "operationIndex": operation_index,
+                        "reason": reason,
+                        "innerRevertHex": "0x" + inner.hex(),
+                    }
+                except Exception as decode_err:
+                    parse_error = {
+                        "kind": "FailedOpWithRevert",
+                        "reason": error_message,
+                        "decodeError": str(decode_err),
+                        "data": error_data,
+                    }
+            else:
+                parse_error = {
+                    "kind": "OtherErrorData",
+                    "selector": selector,
+                    "reason": error_message,
+                    "data": error_data,
+                }
+
+        if "operationIndex" in parse_error:
+            failed_idx = parse_error["operationIndex"]
+            if isinstance(failed_idx, int) and 0 <= failed_idx < len(user_operations):
+                failed_op = {
+                    "index": failed_idx,
+                    "userOperationHash": user_operations[failed_idx].user_operation_hash,
+                }
+
+        return {
+            "success": False,
+            "includeAdditionalOp": include_additional_op,
+            "additionalOpIncluded": additional_op_included,
+            "entrypoint": str(entrypoint),
+            "userOperationHashes": user_operation_hashes,
+            "callData": call_data,
+            "error": parse_error,
+            "failedUserOperation": failed_op,
+            "rawRpcError": error_obj,
+        }
 
     async def _event_p2p_received_gossib(self, req_arguments: dict) -> None:
         peer_id = req_arguments["peer_id"]

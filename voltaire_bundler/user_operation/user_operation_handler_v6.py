@@ -35,6 +35,7 @@ class UserOperationHandlerV6(UserOperationHandler):
             max_priority_fee_per_gas_percentage_multiplier,
             max_verification_gas,
             max_call_data_gas,
+            bundler_address,
         )
         self.logs_incremental_range = logs_incremental_range
         self.logs_number_of_ranges = logs_number_of_ranges

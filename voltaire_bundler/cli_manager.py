@@ -91,8 +91,8 @@ class InitData:
     engine_address: Address | None
     oracle_url: str | None
     paymaster_address: Address | None
-    oracle_call_gas_limit: int
-    oracle_max_fee_per_gas: int
+    inno_engine_address: Address | None
+    inno_oracle_url: str | None
 
 
 def address(ep: str):
@@ -129,7 +129,6 @@ def _get_env_or_default(env_var, default, value_type):
         return value_type(value)
     return default
 
-
 def _normalize_private_key(private_key: str) -> str:
     normalized = private_key.strip()
     if re.fullmatch(r"0x[0-9a-fA-F]{64}", normalized):
@@ -156,7 +155,6 @@ def _parse_encrypted_private_key(
             f"decrypted {arg_name} is not a valid private key"
         ) from pk_error
 
-
 def _read_encrypted_text_from_file(file_path: str, arg_name: str) -> str:
     try:
         with open(file_path, "r", encoding="utf-8") as file:
@@ -169,7 +167,6 @@ def _read_encrypted_text_from_file(file_path: str, arg_name: str) -> str:
     if not encrypted_text:
         raise ValueError(f"{arg_name} file '{file_path}' is empty")
     return encrypted_text
-
 
 def initialize_argument_parser() -> ArgumentParser:
     parser = ArgumentParser(
@@ -281,12 +278,11 @@ def initialize_argument_parser() -> ArgumentParser:
         default=_get_env_or_default("VOLTAIRE_DEBUG", False, lambda v: v.lower() == "true"),
     )
 
-    group2 = parser.add_mutually_exclusive_group()
-
-    group2.add_argument(
+    parser.add_argument(
         "--ethereum_node_debug_trace_call_url",
         help=(
-            "List of  Eth clients JSON-RPC urls for debug_traceCall only - "
+            "List of Eth clients JSON-RPC urls for debug_traceCall "
+            "(validation when not in unsafe mode, eth_simulateBundle) - "
             "defaults to ethereum_node_url value"
         ),
         nargs="?",
@@ -294,11 +290,11 @@ def initialize_argument_parser() -> ArgumentParser:
             "VOLTAIRE_ETHEREUM_NODE_DEBUG_TRACE_CALL_URL", None, str),
     )
 
-    group2.add_argument(
+    parser.add_argument(
         "--unsafe",
         help=(
-            "UNSAFE mode: no storage or opcode checks - "
-            "when debug_traceCall is not available"
+            "UNSAFE mode: skip storage and opcode validation checks "
+            "(does not affect eth_simulateBundle debug_traceCall)"
         ),
         nargs="?",
         const=True,
@@ -681,17 +677,21 @@ def initialize_argument_parser() -> ArgumentParser:
     )
 
     parser.add_argument(
-        "--oracle_call_gas_limit",
-        type=int,
-        help="Gas limit for the oracle update UserOp callData execution (default: 1000000)",
-        default=_get_env_or_default("VOLTAIRE_ORACLE_CALL_GAS_LIMIT", 1000000, int),
+        "--inno_engine_address",
+        type=address,
+        help="Inno engine contract address for Oracle updates.",
+        nargs="?",
+        const=None,
+        default=_get_env_or_default("VOLTAIRE_INNO_ENGINE_ADDRESS", None, str),
     )
 
     parser.add_argument(
-        "--oracle_max_fee_per_gas",
-        type=int,
-        help="Max fee per gas for oracle UserOp in wei (default: 20000000000)",
-        default=_get_env_or_default("VOLTAIRE_ORACLE_MAX_FEE_PER_GAS", 20000000000, int),
+        "--inno_oracle_url",
+        type=str,
+        help="Inno Oracle URL to fetch signatures from.",
+        nargs="?",
+        const=None,
+        default=_get_env_or_default("VOLTAIRE_INNO_ORACLE_URL", None, str),
     )
     return parser
 
@@ -709,11 +709,8 @@ async def parse_args(cmd_args: [str]) -> InitData:
         argument_parser.error("You can only specify either --conditional_rpc or --flashbots_protect_node_url but not both at the same time")
     if args.bundle_node_url and args.flashbots_protect_node_url:
         argument_parser.error("You can only specify either --bundle_node_url or --flashbots_protect_node_url but not both at the same time")
-    if args.ethereum_node_debug_trace_call_url and args.unsafe:
-        argument_parser.error("You can only specify either --ethereum_node_debug_trace_call_url or --unsafe but not both at the same time")
     if args.legacy_mode and args.eip7702:
         argument_parser.error("You can only specify either --is_legacy_mode or --eip7702 but not both at the same time")
-
     encrypted_text_password: str | None = None
 
     def get_encrypted_text_password() -> str:
@@ -761,7 +758,6 @@ async def parse_args(cmd_args: [str]) -> InitData:
             argument_parser.error(str(parse_error))
         except Exception as parse_error:
             argument_parser.error(str(parse_error))
-
     init_data = await get_init_data(args)
     return init_data
 
@@ -1070,8 +1066,8 @@ async def get_init_data(args: Namespace) -> InitData:
         args.engine_address,
         args.oracle_url,
         args.paymaster_address,
-        args.oracle_call_gas_limit,
-        args.oracle_max_fee_per_gas,
+        args.inno_engine_address,
+        args.inno_oracle_url,
     )
 
     if args.verbose:

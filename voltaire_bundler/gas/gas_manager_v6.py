@@ -17,7 +17,6 @@ from voltaire_bundler.user_operation.user_operation_v6 import \
 from voltaire_bundler.utils.eth_client_utils import \
     send_rpc_request_to_eth_client
 
-ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 MIN_CALL_GAS_LIMIT = 21_000
 
 
@@ -32,6 +31,8 @@ class GasManagerV6(GasManager):
     max_call_data_gas: int
     entrypoint_code_override: str
 
+    bundler_address: str
+
     def __init__(
         self,
         ethereum_node_urls,
@@ -41,8 +42,10 @@ class GasManagerV6(GasManager):
         max_priority_fee_per_gas_percentage_multiplier: int,
         max_verification_gas,
         max_call_data_gas,
+        bundler_address,
     ):
         self.ethereum_node_urls = ethereum_node_urls
+        self.bundler_address = bundler_address
         self.chain_id = chain_id
         self.is_legacy_mode = is_legacy_mode
         self.max_fee_per_gas_percentage_multiplier = (
@@ -183,8 +186,8 @@ class GasManagerV6(GasManager):
         )
 
         default_state_overrides: dict[str, Any] = {
-            ZERO_ADDRESS: {
-                # override the "from" zero address balance with a high value
+            self.bundler_address: {
+                # override the caller balance with a high value
                 "balance": "0x314dc6448d9338c15b0a00000000",
             },
             entrypoint: {
@@ -215,7 +218,7 @@ class GasManagerV6(GasManager):
 
         params: list[Any] = [
             {
-                "from": ZERO_ADDRESS,
+                "from": self.bundler_address,
                 "to": entrypoint,
                 "data": call_data,
             },

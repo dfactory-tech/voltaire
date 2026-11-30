@@ -18,7 +18,6 @@ from ..user_operation.user_operation_v7v8 import pack_user_operation_with_signat
 from voltaire_bundler.utils.eth_client_utils import \
     send_rpc_request_to_eth_client
 
-ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 MIN_CALL_GAS_LIMIT = 21_000
 
 
@@ -34,6 +33,8 @@ class GasManagerV7V8(GasManager):
     entrypoint_code_override_v7: str
     entrypoint_code_override_v8: str
 
+    bundler_address: str
+
     def __init__(
         self,
         ethereum_node_urls,
@@ -43,8 +44,10 @@ class GasManagerV7V8(GasManager):
         max_priority_fee_per_gas_percentage_multiplier: int,
         max_verification_gas,
         max_call_data_gas,
+        bundler_address,
     ):
         self.ethereum_node_urls = ethereum_node_urls
+        self.bundler_address = bundler_address
         self.chain_id = chain_id
         self.is_legacy_mode = is_legacy_mode
         self.max_fee_per_gas_percentage_multiplier = (
@@ -153,9 +156,13 @@ class GasManagerV7V8(GasManager):
                 is_continious = True
             elif solidity_error[:10] == "0x59f233d2":  # EstimateCallGasRevertAtMax
                 error_message = failed_op_params_res[0]
+                # Remove zero bytes and show as hex
+                # cleaned_bytes = bytes([b for b in error_message if b != 0])
+                # error_str = f"0x{cleaned_bytes.hex()}"
                 raise ExecutionException(
                     ExecutionExceptionCode.UserOperationReverted,
                     str(bytes([b for b in error_message if b != 0]))  # remove zero bytes from error message
+                    # error_str
                 )
 
         raise ValueError(
@@ -189,8 +196,8 @@ class GasManagerV7V8(GasManager):
             entrypoint_code_override = self.entrypoint_code_override_v7
 
         default_state_overrides: dict[str, Any] = {
-            ZERO_ADDRESS: {
-                # override the "from" zero address balance with a high value
+            self.bundler_address: {
+                # override the caller balance with a high value
                 "balance": "0x314dc6448d9338c15b0a00000000",
             },
             entrypoint: {
@@ -216,7 +223,7 @@ class GasManagerV7V8(GasManager):
         call_data = function_selector + call_data_params.hex()
         params: list[Any] = [
             {
-                "from": ZERO_ADDRESS,
+                "from": self.bundler_address,
                 "to": entrypoint,
                 "data": call_data,
             },
@@ -227,6 +234,7 @@ class GasManagerV7V8(GasManager):
         result: Any = await send_rpc_request_to_eth_client(
             self.ethereum_node_urls, "eth_call", params, None, "error"
         )
+        logging.info(f"eth_call result: {result}")
         if "error" not in result:
             # this should never happen
             logging.critical("balanceOf eth_call failed")
@@ -277,9 +285,13 @@ class GasManagerV7V8(GasManager):
                 error_params
             )
 
+            # Remove zero bytes and show as hex
+            cleaned_bytes = bytes([b for b in inner if b != 0])
+            inner_str = f"0x{cleaned_bytes.hex()}"
+            
             raise ValidationException(
                 ValidationExceptionCode.SimulateValidation,
-                reason + str(bytes([b for b in inner if b != 0]))
+                reason + inner_str
             )
 
         elif error_selector == FailedOp.SELECTOR:

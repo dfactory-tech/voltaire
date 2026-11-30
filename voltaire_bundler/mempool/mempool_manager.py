@@ -45,12 +45,32 @@ class LocalMempoolManager():
     latest_paymaster_deposits_cache_block: int
     min_stake: int
     min_unstake_delay: int
-    max_compined_bundle_user_operations_gas_limit: int = 15_000_000
+    max_compined_bundle_user_operations_gas_limit: int = 70_000_000
     MAX_OPS_PER_REQUEST = 4096
 
     def clear_user_operations(self) -> None:
         self.senders_to_senders_mempools.clear()
         self.paymasters_and_factories_to_ops_hashes_in_mempool.clear()
+
+    def remove_user_operation_by_hash(
+        self,
+        sender_address: Address,
+        user_operation_hash: str,
+    ) -> bool:
+        if sender_address not in self.senders_to_senders_mempools:
+            return False
+
+        sender_mempool = self.senders_to_senders_mempools[sender_address]
+        if user_operation_hash not in sender_mempool.user_operation_hashs_to_verified_user_operation:
+            return False
+
+        del sender_mempool.user_operation_hashs_to_verified_user_operation[
+            user_operation_hash
+        ]
+        self._remove_hash_from_entities_ops_hashes_in_mempool(user_operation_hash)
+        if len(sender_mempool.user_operation_hashs_to_verified_user_operation) == 0:
+            del self.senders_to_senders_mempools[sender_address]
+        return True
 
     async def add_user_operation(
         self,
@@ -829,7 +849,7 @@ class LocalMempoolManager():
                     "to": self.entrypoint,
                     "data": call_data,
                 },
-                "latest", # 'header not found' error fix: use latest block number
+                "latest",
             ]
 
             result: Any = await send_rpc_request_to_eth_client(

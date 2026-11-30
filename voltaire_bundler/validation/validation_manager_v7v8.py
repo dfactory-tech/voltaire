@@ -27,8 +27,6 @@ from .validation_manager import ValidationManager
 from voltaire_bundler.typing import Address
 from voltaire_bundler.utils.eip7702 import format_hex_array_for_rlp_encode
 
-ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
-
 
 class ValidationManagerV7V8(ValidationManager):
     user_operation_handler: UserOperationHandlerV7V8
@@ -242,7 +240,8 @@ class ValidationManagerV7V8(ValidationManager):
 
         params = [
             {
-                "from": ZERO_ADDRESS,
+                # tx.origin during eth_call. Paymasters may require this to be the bundler.
+                "from": self.bundler_address,
                 "to": entrypoint,
                 "data": call_data,
             },
@@ -354,7 +353,8 @@ class ValidationManagerV7V8(ValidationManager):
                 state_overrides[user_operation.sender_address] = {"code": new_code}
         params = [
             {
-                "from": ZERO_ADDRESS,
+                # tx.origin during debug_traceCall. Paymasters may require this to be the bundler.
+                "from": self.bundler_address,
                 "to": entrypoint,
                 "data": call_data,
             },

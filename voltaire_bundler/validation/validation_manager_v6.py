@@ -20,9 +20,6 @@ from voltaire_bundler.user_operation.user_operation_v6 import \
 from voltaire_bundler.validation.tracer_manager import TracerManager
 
 
-ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
-
-
 class ValidationManagerV6(ValidationManager):
     user_operation_handler: UserOperationHandlerV6
 
@@ -240,7 +237,8 @@ class ValidationManagerV6(ValidationManager):
 
         params = [
             {
-                "from": ZERO_ADDRESS,
+                # tx.origin during eth_call. Paymasters may require this to be the bundler.
+                "from": self.bundler_address,
                 "to": entrypoint,
                 "data": call_data,
             },
@@ -295,7 +293,8 @@ class ValidationManagerV6(ValidationManager):
 
         params = [
             {
-                "from": ZERO_ADDRESS,
+                # tx.origin during debug_traceCall. Paymasters may require this to be the bundler.
+                "from": self.bundler_address,
                 "to": entrypoint,
                 "data": call_data,
             },

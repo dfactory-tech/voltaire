@@ -3,6 +3,7 @@ import copy
 from datetime import datetime
 import logging
 import math
+import os
 from typing import Any, cast
 import aiohttp
 
@@ -31,6 +32,18 @@ from voltaire_bundler.utils.eth_client_utils import \
 from ..mempool.reputation_manager import ReputationManager
 import json
 
+# keccak256("UserOperationRevertReason(bytes32,address,uint256,bytes)")
+USER_OPERATION_REVERT_REASON_TOPIC = (
+    "0x1c4fada7374c0a9ee8841fc38afe82932dc0f8e69012e927f061a8bae611a201"
+)
+
+
+def _normalize_hex32(h: str) -> str:
+    t = h.lower()
+    if t.startswith("0x"):
+        t = t[2:]
+    return t.zfill(64)[-64:]
+
 
 class BundlerManager:
     ethereum_node_urls: list[str]
@@ -56,6 +69,7 @@ class BundlerManager:
     user_operations_to_ban: dict[
         str, tuple[UserOperationV6 | UserOperationV7V8, str, Address]]
     gas_price_percentage_multiplier: int
+    bundle_execution_logs_tracer: str
 
     def __init__(
         self,
@@ -77,8 +91,8 @@ class BundlerManager:
         engine_address: Address | None = None,
         oracle_url: str | None = None,
         paymaster_address: Address | None = None,
-        oracle_call_gas_limit: int = 1000000,
-        oracle_max_fee_per_gas: int = 20000000000,
+        inno_engine_address: Address | None = None,
+        inno_oracle_url: str | None = None,
     ):
         self.local_mempool_manager_v6 = local_mempool_manager_v6
         self.local_mempool_manager_v7 = local_mempool_manager_v7
@@ -116,22 +130,90 @@ class BundlerManager:
         self.engine_address = engine_address
         self.oracle_url = oracle_url
         self.paymaster_address = paymaster_address
-        self.oracle_call_gas_limit = oracle_call_gas_limit
-        self.oracle_max_fee_per_gas = oracle_max_fee_per_gas
+        self.inno_engine_address = inno_engine_address
+        self.inno_oracle_url = inno_oracle_url
+        self.ethereum_node_debug_trace_call_urls = ethereum_node_urls
+        _tracer_path = os.path.join(
+            os.path.dirname(__file__), "..", "validation", "BundleExecutionLogsTracer.js"
+        )
+        with open(_tracer_path, encoding="utf-8") as f:
+            self.bundle_execution_logs_tracer = f.read()
+
+    async def _userop_hashes_reverted_in_bundle_trace(
+        self,
+        call_params: dict[str, Any],
+        entrypoint_proxy_bytecode: str,
+    ) -> set[str] | None:
+        """
+        Returns set of userOp hashes (normalized 64-char hex) that emitted
+        UserOperationRevertReason during the same simulation as eth_call
+        bundle check. None if the trace RPC failed.
+        """
+        state_overrides = {
+            "0x0000000000000000000000000000000000000000": {
+                "code": entrypoint_proxy_bytecode
+            }
+        }
+        trace_params = [
+            call_params,
+            "latest",
+            {
+                "tracer": self.bundle_execution_logs_tracer,
+                "timeout": "60s",
+                "stateOverrides": state_overrides,
+            },
+        ]
+        res: Any = await send_rpc_request_to_eth_client(
+            self.ethereum_node_debug_trace_call_urls,
+            "debug_traceCall",
+            trace_params,
+        )
+        if "error" in res:
+            logging.error(
+                "debug_traceCall failed during bundle execution check: "
+                + str(res.get("error"))
+            )
+            return None
+        if "result" not in res:
+            logging.error(
+                "debug_traceCall missing result during bundle execution check"
+            )
+            return None
+        logs = res["result"].get("logs") if isinstance(res["result"], dict) else None
+        if logs is None:
+            return set()
+        reverted: set[str] = set()
+        for entry in logs:
+            topics = entry.get("topics") if isinstance(entry, dict) else None
+            if not topics or len(topics) < 2:
+                continue
+            t0 = topics[0].lower()
+            if t0 != USER_OPERATION_REVERT_REASON_TOPIC.lower():
+                continue
+            reverted.add(_normalize_hex32(topics[1]))
+        return reverted, cast(list[dict[str, Any]], logs)
 
     async def _get_additional_userop(
         self,
         entrypoint: Address,
-        highest_verified_at_block: int | None = None
+        highest_verified_at_block: int | None = None,
+        user_operations = []
     ) -> UserOperationV6 | UserOperationV7V8 | None:
         logging.info(f"Start get_additional_userop...")
         if (self.oracle_account_address is None or 
             self.oracle_account_private_key is None or 
-            self.engine_address is None or
-            self.oracle_url is None or
-            self.paymaster_address is None):
+            self.engine_address is None):
             return None
-        
+        engine_address = self.engine_address
+        oracle_url = self.oracle_url
+
+        user_operation = user_operations[-1]
+        call_data = user_operation.call_data
+        if '0x' + call_data.hex()[32:72] == self.inno_engine_address.lower():
+            engine_address = self.inno_engine_address
+            oracle_url = self.inno_oracle_url
+            logging.info("inno op")
+
         try:
             current_block_number_hex = "latest"
             if highest_verified_at_block is not None:
@@ -142,8 +224,10 @@ class BundlerManager:
             
             timeout = aiohttp.ClientTimeout(total=5)
             async with aiohttp.ClientSession(timeout=timeout) as session:
+                if oracle_url is None:
+                    return None
                 logging.info(f"Start fetch Oracle signatures...")
-                async with session.get(self.oracle_url) as response:
+                async with session.get(oracle_url) as response:
                     if response.status != 200:
                         logging.warning(f"Failed to fetch Oracle signatures: HTTP {response.status}")
                         return None
@@ -193,7 +277,7 @@ class BundlerManager:
             execute_calldata = execute_selector + encode(
                 ["address", "uint256", "bytes"],
                 [
-                    self.engine_address,
+                    engine_address,
                     0,
                     update_oracles_calldata
                 ]
@@ -225,16 +309,18 @@ class BundlerManager:
                 )
                 return None
             
+            if self.paymaster_address is None:
+                return None
             userop_dict = {
                 "sender": self.oracle_account_address,
                 "nonce": hex(nonce),
                 "factory": None,
                 "factoryData": None,
                 "callData": "0x" + execute_calldata.hex(),
-                "callGasLimit": hex(self.oracle_call_gas_limit),
+                "callGasLimit": hex(4000000),
                 "verificationGasLimit": hex(200000),
                 "preVerificationGas": hex(200000),
-                "maxFeePerGas": hex(self.oracle_max_fee_per_gas),
+                "maxFeePerGas": hex(20000000000),
                 "maxPriorityFeePerGas": hex(1000000000),
                 "paymaster": self.paymaster_address,
                 "paymasterVerificationGasLimit": hex(100000),
@@ -319,10 +405,10 @@ class BundlerManager:
         await asyncio.gather(*tasks_arr)
 
         useroperation_banning_ops = []
-        for user_operation, reason, entrypoint in self.user_operations_to_ban.values():
-            useroperation_banning_ops.append(
-                self.handle_useroperation_banning(user_operation, reason, entrypoint)
-            )
+        # for user_operation, reason, entrypoint in self.user_operations_to_ban.values():
+        #     useroperation_banning_ops.append(
+        #         self.handle_useroperation_banning(user_operation, reason, entrypoint)
+        #     )
         self.user_operations_to_ban = {}
         await asyncio.gather(*useroperation_banning_ops)
 
@@ -378,19 +464,30 @@ class BundlerManager:
         self,
         user_operations: list[UserOperationV7V8] | list[UserOperationV6],
         mempool_manager: LocalMempoolManagerV8 | LocalMempoolManagerV7 | LocalMempoolManagerV6,
-        highest_verified_at_block: int
+        highest_verified_at_block: int,
+        strict_bundle_atomic: bool = False,
     ) -> None:
+        bundle_result: dict[str, Any] = {"transactionHash": None, "executionLogs": []}
         entrypoint = mempool_manager.entrypoint
         num_of_user_operations = len(user_operations)
         if num_of_user_operations == 0:
-            return
-
-        additional_userop = await self._get_additional_userop(
-            entrypoint, highest_verified_at_block
-        )
-        if additional_userop is not None:
-            user_operations.insert(0, additional_userop)
-            logging.info("Added additional userOp to bundle")
+            return bundle_result
+        need_additional_userop = True
+        if num_of_user_operations == 1:
+            user_operation = user_operations[0]
+            sender_address = user_operation.sender_address
+            call_data = user_operation.call_data
+            if call_data.hex()[:72] == 'b61d27f6' + '0'*24 + sender_address.lower()[-40:]:
+                need_additional_userop = False
+                logging.info("setSessionKey op")
+        
+        if need_additional_userop:
+            additional_userop = await self._get_additional_userop(
+                entrypoint, highest_verified_at_block, user_operations
+            )
+            if additional_userop is not None:
+                user_operations.insert(0, additional_userop)
+                logging.info("Added additional userOp to bundle")
         logging.debug(user_operations)
         
         num_of_user_operations = len(user_operations)
@@ -402,7 +499,8 @@ class BundlerManager:
             user_operations,
             self.bundler_address,
             entrypoint,
-            highest_verified_at_block
+            highest_verified_at_block,
+            strict_bundle_atomic=strict_bundle_atomic,
         )
 
         block_max_fee_per_gas_op = send_rpc_request_to_eth_client(
@@ -432,14 +530,15 @@ class BundlerManager:
             tasks = await asyncio.gather(*tasks_arr)
         except ExecutionException as err:
             logging.error(f"Sending bundle failed with erro: {err.message}")
-            return
+            return bundle_result
 
-        call_data, gas_estimation_hex, merged_storage_map, auth_list = tasks[0]
+        call_data, gas_estimation_hex, merged_storage_map, auth_list, execution_logs = tasks[0]
+        bundle_result["executionLogs"] = execution_logs
 
         if call_data is None or gas_estimation_hex is None:
             logging.debug(
                 "Sending bundle failed. failed call data or gas estimation.")
-            return
+            return bundle_result
 
         block_max_fee_per_gas = tasks[1]["result"]
         nonce = tasks[2]["result"]
@@ -554,6 +653,8 @@ class BundlerManager:
                 ],
             )
 
+        logging.debug(f"eth_sendRawTransaction result: {result}")
+
         if "error" in result:
             if "message" in result["error"]:
                 logging.error("Failed to send bundle." + str(result["error"]))
@@ -591,7 +692,10 @@ class BundlerManager:
                         )
 
                         await self.send_bundle(
-                            user_operations, mempool_manager, highest_verified_at_block
+                            user_operations,
+                            mempool_manager,
+                            highest_verified_at_block,
+                            strict_bundle_atomic,
                         )
                     else:
                         logging.error(
@@ -639,6 +743,7 @@ class BundlerManager:
             logging.info(
                 "Bundle was sent with transaction hash : " + transaction_hash)
             self.gas_price_percentage_multiplier = 100
+            bundle_result["transactionHash"] = transaction_hash
 
             self.update_monitor_status_transation_hash(
                 user_operations,
@@ -652,6 +757,7 @@ class BundlerManager:
                     user_operation.factory_address_lowercase,
                     user_operation.paymaster_address_lowercase,
                 )
+        return bundle_result
 
     async def remove_included_and_readd_to_mempool_userops_monitoring(
             self,
@@ -770,20 +876,23 @@ class BundlerManager:
         bundler: Address,
         entrypoint: Address,
         highest_verified_at_block: int,
-        recursion_depth: int = 0
+        recursion_depth: int = 0,
+        strict_bundle_atomic: bool = False,
     ) -> tuple[
             str | None,
             int | None,
             dict[str, str | dict[str, str]] | None,
             list,
+            list[dict[str, Any]],
     ]:
+        highest_verified_at_block=9957
         recursion_depth = recursion_depth + 1
         if recursion_depth > 100:
             # this shouldn't happen
             logging.error(
                 "create_bundle_calldata_and_estimate_gas recursion too deep."
             )
-            return None, None, None, []
+            return None, None, None, [], []
 
         user_operations_list = []
         auth_list = []
@@ -842,6 +951,7 @@ class BundlerManager:
                 }
             ]
         )
+        logging.debug(f"eth_call result: {result}")
         if "result" in result:
             merged_storage_map = None
             if self.conditional_rpc is not None:
@@ -867,7 +977,25 @@ class BundlerManager:
                     merged_storage_map[
                         user_operation.sender_address
                     ] = root_hash_result["result"]["storageHash"]
-            return call_data, bundle_gas_limit, merged_storage_map, auth_list
+            if strict_bundle_atomic:
+                trace_result = await self._userop_hashes_reverted_in_bundle_trace(
+                    params, entrypoint_proxy_bytecode
+                )
+                if isinstance(trace_result, tuple):
+                    reverted_hashes, execution_logs = trace_result
+                else:
+                    # backward compatibility if older runtime returns only hashes
+                    reverted_hashes = trace_result
+                    execution_logs = []
+                if reverted_hashes is None:
+                    logging.error(
+                        "Bundle execution trace failed; not sending bundle."
+                    )
+                    return None, None, None, [], execution_logs
+                if len(reverted_hashes) > 0:
+                    return None, None, None, [], execution_logs
+                return call_data, bundle_gas_limit, merged_storage_map, auth_list, execution_logs
+            return call_data, bundle_gas_limit, merged_storage_map, auth_list, []
         # the bundler performs the third validation of the entire UserOperations
         # bundle. If any of the UserOperations fail validation,
         # the bundler drops them, and updates their reputation,
@@ -888,7 +1016,9 @@ class BundlerManager:
                     user_operations,
                     bundler,
                     entrypoint,
-                    recursion_depth
+                    highest_verified_at_block,
+                    recursion_depth,
+                    strict_bundle_atomic,
                 )
 
             if "data" in result["error"]:
@@ -911,7 +1041,7 @@ class BundlerManager:
                         "Dropping all user operations."
                         + str(result["error"])
                     )
-                    return None, None, None, []
+                    return None, None, None, [], []
 
                 user_operation = user_operations[operation_index]
                 if user_operation.number_of_add_to_mempool_attempts > 1:
@@ -925,6 +1055,15 @@ class BundlerManager:
                         user_operation.user_operation_hash
                     ] = (user_operation, reason, entrypoint)
 
+                if strict_bundle_atomic:
+                    logging.info(
+                        "Bundle contains useroperation failing third validation; "
+                        "skipping entire bundle. "
+                        f"useroperation: {user_operation.user_operation_hash}. "
+                        f"reason: {reason}"
+                    )
+                    return None, None, None, [], []
+
                 logging.debug(
                     "Dropping user operation that failed third validation."
                     f"useroperation: {user_operation.user_operation_hash}."
@@ -936,18 +1075,20 @@ class BundlerManager:
                         user_operations,
                         bundler,
                         entrypoint,
-                        recursion_depth
+                        highest_verified_at_block,
+                        recursion_depth,
+                        strict_bundle_atomic,
                     )
                 else:
                     logging.info("No useroperations to bundle")
-                    return None, None, None, []
+                    return None, None, None, [], []
 
         logging.error(
             "Unexpected error during gas estimation for bundle." +
             "Dropping all user operations."
             + str(result["error"])
         )
-        return None, None, None, []
+        return None, None, None, [], []
 
     async def handle_useroperation_banning(
         self,

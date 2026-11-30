@@ -264,8 +264,8 @@ def validate_entity_banned_opcodes(
     is_factory_staked: bool | None,
 ) -> None:
     # opcodes from [OP-011]
+    # ORIGIN is allowed so a paymaster can check tx.origin == trustedBundler.
     BANNED_OPCODES = [
-        "ORIGIN",
         "GASPRICE",
         "BLOCKHASH",
         "COINBASE",

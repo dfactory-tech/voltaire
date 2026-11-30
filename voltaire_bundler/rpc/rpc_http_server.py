@@ -170,6 +170,17 @@ async def eth_sendUserOperation(
     )
     return result
 
+@REQUEST_TIME_chainId_eth_sendUserOperation.time()
+async def eth_sendUserOperationAtomic(
+    userOperationJson: dict[str, Any], entrypoint: str
+):
+    result = await _handle_rpc_request(
+        endpoint_id="bundler_endpoint",
+        request_type="rpc_sendUserOperationAtomic",
+        request_arguments=[userOperationJson, entrypoint],
+    )
+    return result
+
 
 @REQUEST_TIME_chainId_eth_getUserOperationReceipt.time()
 async def eth_getUserOperationReceipt(userOperationHash: str):
@@ -261,6 +272,25 @@ async def debug_bundler_setBundlingMode(mode: str):
     )
     return result
 
+async def eth_simulateBundle(
+    userOperationJson: dict[str, Any],
+    entrypoint: str,
+    includeAdditionalOp: bool = True,
+    highestVerifiedAtBlock: int | None = None,
+):
+    result = await _handle_rpc_request(
+        endpoint_id="bundler_endpoint",
+        request_type="eth_simulateBundle",
+        request_arguments=[
+            userOperationJson,
+            entrypoint,
+            includeAdditionalOp,
+            highestVerifiedAtBlock,
+        ],
+    )
+    return result
+
+
 
 async def web3_bundlerVersion():
     return Success(version("voltaire_bundler"))
@@ -279,10 +309,12 @@ METHODS: dict[str, Callable] = {
     "eth_supportedEntryPoints": eth_supportedEntryPoints,
     "eth_estimateUserOperationGas": eth_estimateUserOperationGas,
     "eth_sendUserOperation": eth_sendUserOperation,
+    "eth_sendUserOperationAtomic": eth_sendUserOperationAtomic,
     "eth_getUserOperationReceipt": eth_getUserOperationReceipt,
     "eth_getUserOperationByHash": eth_getUserOperationByHash,
     "web3_bundlerVersion": web3_bundlerVersion,
     "voltaire_feesPerGas": voltaire_feesPerGas,
+    "eth_simulateBundle": eth_simulateBundle,
 }
 
 
