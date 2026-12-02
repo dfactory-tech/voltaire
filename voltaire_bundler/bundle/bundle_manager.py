@@ -193,6 +193,49 @@ class BundlerManager:
             reverted.add(_normalize_hex32(topics[1]))
         return reverted, cast(list[dict[str, Any]], logs)
 
+    def _oracle_price_update_configured(self) -> bool:
+        """True when this bundler is expected to prepend an Oraclum price update."""
+        return (
+            self.oracle_account_address is not None
+            and self.oracle_account_private_key is not None
+            and self.engine_address is not None
+            and self.oracle_url is not None
+            and self.paymaster_address is not None
+        )
+
+    async def _fetch_oraclum_sigs(self, oracle_url: str) -> list:
+        """Fetch signed prices from Oraclum. Tries once more on timeout / bad response."""
+        last_error: Exception | str | None = None
+        for attempt in range(2):
+            try:
+                timeout = aiohttp.ClientTimeout(total=5)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    logging.info(
+                        "Start fetch Oracle signatures (attempt %s/2)...", attempt + 1
+                    )
+                    async with session.get(oracle_url) as response:
+                        if response.status != 200:
+                            last_error = f"HTTP {response.status}"
+                            logging.warning(
+                                "Failed to fetch Oracle signatures: %s", last_error
+                            )
+                            continue
+                        oraclum_sigs = await response.json(content_type=None)
+                        logging.info(f"oraclum_sigs: {oraclum_sigs}")
+                        if not oraclum_sigs or not isinstance(oraclum_sigs, list):
+                            last_error = f"invalid format: {type(oraclum_sigs)}"
+                            logging.warning(
+                                "Invalid Oracle signatures format: %s", last_error
+                            )
+                            continue
+                        return oraclum_sigs
+            except Exception as e:
+                last_error = e
+                logging.warning(
+                    "Oraclum fetch attempt %s/2 failed: %s", attempt + 1, e
+                )
+        raise RuntimeError(f"Oraclum unavailable after 2 attempts: {last_error}")
+
     async def _get_additional_userop(
         self,
         entrypoint: Address,
@@ -200,9 +243,7 @@ class BundlerManager:
         user_operations = []
     ) -> UserOperationV6 | UserOperationV7V8 | None:
         logging.info(f"Start get_additional_userop...")
-        if (self.oracle_account_address is None or 
-            self.oracle_account_private_key is None or 
-            self.engine_address is None):
+        if not self._oracle_price_update_configured():
             return None
         engine_address = self.engine_address
         oracle_url = self.oracle_url
@@ -213,6 +254,8 @@ class BundlerManager:
             engine_address = self.inno_engine_address
             oracle_url = self.inno_oracle_url
             logging.info("inno op")
+        if oracle_url is None:
+            return None
 
         try:
             current_block_number_hex = "latest"
@@ -221,24 +264,13 @@ class BundlerManager:
             else:
                 block_info_result = await get_block_info(self.ethereum_node_urls, "latest")
                 current_block_number_hex = block_info_result[0]
-            
-            timeout = aiohttp.ClientTimeout(total=5)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                if oracle_url is None:
-                    return None
-                logging.info(f"Start fetch Oracle signatures...")
-                async with session.get(oracle_url) as response:
-                    if response.status != 200:
-                        logging.warning(f"Failed to fetch Oracle signatures: HTTP {response.status}")
-                        return None
-                    
-                    oraclum_sigs = await response.json(content_type=None)
-                    logging.info(f"oraclum_sigs: {oraclum_sigs}")
 
-                    if not oraclum_sigs or not isinstance(oraclum_sigs, list):
-                        logging.warning(f"Invalid Oracle signatures format: {type(oraclum_sigs)}")
-                        return None
-            
+            try:
+                oraclum_sigs = await self._fetch_oraclum_sigs(oracle_url)
+            except Exception as fetch_error:
+                logging.warning("Failed to fetch Oracle signatures: %s", fetch_error)
+                return None
+
             try:
                 oracle_sigs = []
                 for oracle_sig in oraclum_sigs:
@@ -348,6 +380,46 @@ class BundlerManager:
         except Exception as e:
             logging.error(f"Failed to create additional userOp: {e}", exc_info=True)
             return None
+
+    def _user_operation_in_monitor(self, user_operation_hash: str) -> bool:
+        if user_operation_hash in self.user_operations_to_monitor_v8:
+            return True
+        if user_operation_hash in self.user_operations_to_monitor_v7:
+            return True
+        if (
+            self.user_operations_to_monitor_v6 is not None
+            and user_operation_hash in self.user_operations_to_monitor_v6
+        ):
+            return True
+        return False
+
+    async def _requeue_held_user_operations(
+        self,
+        user_operations: list[UserOperationV7V8] | list[UserOperationV6],
+        mempool_manager: LocalMempoolManagerV8 | LocalMempoolManagerV7 | LocalMempoolManagerV6,
+    ) -> None:
+        """Put ops back when a send was held for missing Oraclum prices.
+
+        Cron-path ops are already on the monitor queue and will be re-added from
+        there. Immediate-send ops were removed from the mempool and are not
+        monitored, so they must be re-queued here.
+        """
+        for user_operation in user_operations:
+            user_operation_hash = user_operation.user_operation_hash
+            if self._user_operation_in_monitor(user_operation_hash):
+                continue
+            try:
+                await mempool_manager.add_user_operation(user_operation)
+                logging.info(
+                    "Re-queued user operation %s after Oraclum hold",
+                    user_operation_hash,
+                )
+            except Exception as e:
+                logging.error(
+                    "Failed to re-queue user operation %s after Oraclum hold: %s",
+                    user_operation_hash,
+                    e,
+                )
 
     async def send_next_bundle(self) -> None:
         await self.update_send_queue_and_monitor_queue()
@@ -488,6 +560,17 @@ class BundlerManager:
             if additional_userop is not None:
                 user_operations.insert(0, additional_userop)
                 logging.info("Added additional userOp to bundle")
+            elif self._oracle_price_update_configured():
+                # AUD-SYS-012: without a price update these trades fail with
+                # "Not current block". Hold for the next bundle interval instead.
+                logging.warning(
+                    "Oraclum prices unavailable; holding bundle with "
+                    f"{num_of_user_operations} user operation(s) for the next interval"
+                )
+                await self._requeue_held_user_operations(
+                    user_operations, mempool_manager
+                )
+                return bundle_result
         logging.debug(user_operations)
         
         num_of_user_operations = len(user_operations)
