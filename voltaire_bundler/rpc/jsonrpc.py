@@ -69,17 +69,6 @@ class RPCInvalidMethodParams(RPCFault):
         )
 
 
-def dictkeyclean(d):
-    """Convert all keys of the dict 'd' to (ascii-)strings.
-
-    :Raises: UnicodeEncodeError
-    """
-    new_d = {}
-    for (k, v) in d.iteritems():
-        new_d[str(k)] = v
-    return new_d
-
-
 def validate_and_load_json_rpc_request(
     string: str, methods: dict[str, Any]
 ) -> tuple[str, dict | None, str | None]:
@@ -103,15 +92,12 @@ def validate_and_load_json_rpc_request(
         raise RPCMethodNotFound("RPC method not found.")
     if "params" not in data:
         data["params"] = ()
-    # convert params-keys from unicode to str
+    # every method of this bundler takes its parameters by position
     elif isinstance(data["params"], dict):
-        try:
-            data["params"] = dictkeyclean(data["params"])
-        except UnicodeEncodeError:
-            raise RPCInvalidMethodParams("Parameter-names must be in ascii.")
+        raise RPCInvalidMethodParams("'params' must be an array.")
     elif not isinstance(data["params"], (list, tuple)):
         raise RPCInvalidRPC(
-                "Invalid Request, 'params' must be an array or object.")
+                "Invalid Request, 'params' must be an array.")
     if not (
         len(data) == 3 or
         ("id" in data and len(data) == 4)
