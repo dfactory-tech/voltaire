@@ -1106,34 +1106,21 @@ class ExecutionEndpoint(Endpoint):
             trace_error: str | None = None
             trace_timeout = "300s"
             trace_block_tag = "latest"
-            trace_options = {
-                "tracer": self.bundler_collector_tracer,
-                "timeout": trace_timeout,
-                "stateOverrides": {
-                    "0x0000000000000000000000000000000000000000": {
-                        "code": entrypoint_proxy_bytecode
-                    }
-                },
-            }
-            trace_params = [params, trace_block_tag, trace_options]
-            trace_res: Any = await send_rpc_request_to_eth_client(
-                self.ethereum_node_debug_trace_call_urls,
-                "debug_traceCall",
-                trace_params,
+            # The same check a checked send makes (eth_sendUserOperationAtomic),
+            # so that what is reported here is what that send would decide:
+            # traced on the prices the bundle will meet, and on the head
+            # block's prices too while the head block is young.
+            checked = await self.bundle_manager._userop_hashes_reverted_in_bundle_trace(
+                params,
+                entrypoint_proxy_bytecode,
+                tracer=self.bundler_collector_tracer,
+                timeout=trace_timeout,
+                node_urls=self.ethereum_node_debug_trace_call_urls,
             )
-            if "result" in trace_res and trace_res["result"] is not None:
-                tr = trace_res["result"]
-                # logging.debug(f"{tr}")
-                if isinstance(tr, dict) and "logs" in tr:
-                    execution_logs = tr["logs"]
-                else:
-                    trace_error = "debug_traceCall result has no logs field"
-            elif "error" in trace_res:
-                err = trace_res["error"]
-                if isinstance(err, dict) and "message" in err:
-                    trace_error = str(err["message"])
-                else:
-                    trace_error = str(err)
+            if checked is None:
+                trace_error = "debug_traceCall failed"
+            else:
+                _, execution_logs = checked
 
             return {
                 "success": True,
@@ -1145,6 +1132,11 @@ class ExecutionEndpoint(Endpoint):
                 "ethCallResult": result["result"],
                 "ethCallBlockTag": "pending",
                 "traceBlockTag": trace_block_tag,
+                # False when the trace could not be given the fresh prices: it
+                # then judges on the head block's price and is no guide.
+                "checkedAsSent": (
+                    checked is not None and self.bundle_manager.fresh_prices.working
+                ),
                 "executionLogs": execution_logs,
                 "traceError": trace_error,
             }
