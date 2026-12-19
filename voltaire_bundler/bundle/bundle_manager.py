@@ -15,6 +15,7 @@ from voltaire_bundler.cli_manager import ConditionalRpc
 from voltaire_bundler.user_operation.models import \
     FailedOp, FailedOpWithRevert
 from voltaire_bundler.bundle.exceptions import ExecutionException, ValidationException
+from voltaire_bundler.bundle.fresh_prices import FreshPrices
 from voltaire_bundler.mempool.mempool_manager_v6 import LocalMempoolManagerV6
 from voltaire_bundler.mempool.mempool_manager_v7 import LocalMempoolManagerV7
 from voltaire_bundler.mempool.mempool_manager_v8 import LocalMempoolManagerV8
@@ -133,38 +134,37 @@ class BundlerManager:
         self.inno_engine_address = inno_engine_address
         self.inno_oracle_url = inno_oracle_url
         self.ethereum_node_debug_trace_call_urls = ethereum_node_urls
+        self.fresh_prices = FreshPrices(
+            lambda method, params: send_rpc_request_to_eth_client(
+                self.ethereum_node_urls, method, params
+            )
+        )
         _tracer_path = os.path.join(
             os.path.dirname(__file__), "..", "validation", "BundleExecutionLogsTracer.js"
         )
         with open(_tracer_path, encoding="utf-8") as f:
             self.bundle_execution_logs_tracer = f.read()
 
-    async def _userop_hashes_reverted_in_bundle_trace(
+    async def _trace_bundle_logs(
         self,
         call_params: dict[str, Any],
-        entrypoint_proxy_bytecode: str,
-    ) -> set[str] | None:
-        """
-        Returns set of userOp hashes (normalized 64-char hex) that emitted
-        UserOperationRevertReason during the same simulation as eth_call
-        bundle check. None if the trace RPC failed.
-        """
-        state_overrides = {
-            "0x0000000000000000000000000000000000000000": {
-                "code": entrypoint_proxy_bytecode
-            }
-        }
+        state_overrides: dict[str, Any],
+        tracer: str | None = None,
+        timeout: str = "60s",
+        node_urls: list[str] | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Logs of the bundle traced on the head block. None if the trace RPC failed."""
         trace_params = [
             call_params,
             "latest",
             {
-                "tracer": self.bundle_execution_logs_tracer,
-                "timeout": "60s",
+                "tracer": tracer or self.bundle_execution_logs_tracer,
+                "timeout": timeout,
                 "stateOverrides": state_overrides,
             },
         ]
         res: Any = await send_rpc_request_to_eth_client(
-            self.ethereum_node_debug_trace_call_urls,
+            node_urls or self.ethereum_node_debug_trace_call_urls,
             "debug_traceCall",
             trace_params,
         )
@@ -181,17 +181,79 @@ class BundlerManager:
             return None
         logs = res["result"].get("logs") if isinstance(res["result"], dict) else None
         if logs is None:
-            return set()
+            return []
+        return cast(list[dict[str, Any]], logs)
+
+    @staticmethod
+    def _userop_hashes_reverted_in_logs(logs: list[dict[str, Any]]) -> set[str]:
         reverted: set[str] = set()
         for entry in logs:
             topics = entry.get("topics") if isinstance(entry, dict) else None
             if not topics or len(topics) < 2:
                 continue
-            t0 = topics[0].lower()
-            if t0 != USER_OPERATION_REVERT_REASON_TOPIC.lower():
+            t0 = _normalize_hex32(topics[0])
+            if t0 != _normalize_hex32(USER_OPERATION_REVERT_REASON_TOPIC):
                 continue
             reverted.add(_normalize_hex32(topics[1]))
-        return reverted, cast(list[dict[str, Any]], logs)
+        return reverted
+
+    async def _userop_hashes_reverted_in_bundle_trace(
+        self,
+        call_params: dict[str, Any],
+        entrypoint_proxy_bytecode: str,
+        tracer: str | None = None,
+        timeout: str = "60s",
+        node_urls: list[str] | None = None,
+    ) -> tuple[set[str], list[dict[str, Any]]] | None:
+        """
+        Returns the userOp hashes (normalized 64-char hex) that emitted
+        UserOperationRevertReason when the bundle is traced, and the logs of
+        the trace. None if the trace RPC failed.
+
+        The trace runs on the head block. For the feeds whose price the head
+        block holds, the bundle's own price update would be ignored there, so
+        the trace is given the override that lets it through (fresh_prices.py).
+        While the head block is young the transaction may still land under its
+        number, where the head block's price stands: then both are traced, and
+        a userOp that reverts in either counts as reverted.
+        """
+        proxy_override = {
+            "0x0000000000000000000000000000000000000000": {
+                "code": entrypoint_proxy_bytecode
+            }
+        }
+        fresh_overrides, head_is_young = await self.fresh_prices.state_overrides()
+        traces: list[list[dict[str, Any]]] = []
+        if fresh_overrides:
+            fresh_logs = await self._trace_bundle_logs(
+                call_params, {**proxy_override, **fresh_overrides},
+                tracer, timeout, node_urls,
+            )
+            if fresh_logs is None:
+                logging.error(
+                    "Trace with fresh price overrides failed; "
+                    "tracing on the head block as it is"
+                )
+                self.fresh_prices.trace_refused = True
+                fresh_overrides = {}
+            else:
+                self.fresh_prices.trace_refused = False
+                traces.append(fresh_logs)
+        if not fresh_overrides or head_is_young:
+            plain_logs = await self._trace_bundle_logs(
+                call_params, proxy_override, tracer, timeout, node_urls
+            )
+            if plain_logs is None:
+                return None
+            traces.append(plain_logs)
+        reverted: set[str] = set()
+        execution_logs = traces[0]
+        for logs in traces:
+            found = self._userop_hashes_reverted_in_logs(logs)
+            if found and not reverted:
+                execution_logs = logs
+            reverted |= found
+        return reverted, execution_logs
 
     def _oracle_price_update_configured(self) -> bool:
         """True when this bundler is expected to prepend an Oraclum price update."""
@@ -560,6 +622,15 @@ class BundlerManager:
             if additional_userop is not None:
                 user_operations.insert(0, additional_userop)
                 logging.info("Added additional userOp to bundle")
+            elif self._oracle_price_update_configured() and strict_bundle_atomic:
+                # A checked send is sent now, checked, or not at all. Put back
+                # in the mempool it would go out later without the check, so
+                # it is given back to the caller unsent.
+                logging.warning(
+                    "Oraclum prices unavailable; checked send of "
+                    f"{num_of_user_operations} user operation(s) not sent"
+                )
+                return bundle_result
             elif self._oracle_price_update_configured():
                 # AUD-SYS-012: without a price update these trades fail with
                 # "Not current block". Hold for the next bundle interval instead.
