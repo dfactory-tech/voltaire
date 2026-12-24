@@ -140,9 +140,11 @@ class BundlerManager:
         self.ethereum_node_debug_trace_call_urls = (
             ethereum_node_debug_trace_call_urls or ethereum_node_urls
         )
+        # Asked of the node that runs the trace, so that the head block the
+        # overrides are worked out for is the head block the trace runs on.
         self.fresh_prices = FreshPrices(
             lambda method, params: send_rpc_request_to_eth_client(
-                self.ethereum_node_urls, method, params
+                self.ethereum_node_debug_trace_call_urls, method, params
             )
         )
         _tracer_path = os.path.join(
