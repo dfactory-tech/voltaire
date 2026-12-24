@@ -208,6 +208,7 @@ class ExecutionEndpoint(Endpoint):
             paymaster_address,
             inno_engine_address,
             inno_oracle_url,
+            ethereum_node_debug_trace_call_urls,
         )
         self.peer_ids_to_cursor = dict()
         self.peer_ids_to_user_ops_hashes_queue = dict()

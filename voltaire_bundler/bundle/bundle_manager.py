@@ -94,6 +94,7 @@ class BundlerManager:
         paymaster_address: Address | None = None,
         inno_engine_address: Address | None = None,
         inno_oracle_url: str | None = None,
+        ethereum_node_debug_trace_call_urls: list[str] | None = None,
     ):
         self.local_mempool_manager_v6 = local_mempool_manager_v6
         self.local_mempool_manager_v7 = local_mempool_manager_v7
@@ -133,7 +134,12 @@ class BundlerManager:
         self.paymaster_address = paymaster_address
         self.inno_engine_address = inno_engine_address
         self.inno_oracle_url = inno_oracle_url
-        self.ethereum_node_debug_trace_call_urls = ethereum_node_urls
+        # The node that answers debug_traceCall (--ethereum_node_debug_trace_call_url).
+        # The trace before a checked send goes there too: the main node may have
+        # the debug API switched off.
+        self.ethereum_node_debug_trace_call_urls = (
+            ethereum_node_debug_trace_call_urls or ethereum_node_urls
+        )
         self.fresh_prices = FreshPrices(
             lambda method, params: send_rpc_request_to_eth_client(
                 self.ethereum_node_urls, method, params
