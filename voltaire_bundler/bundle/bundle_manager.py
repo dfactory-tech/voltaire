@@ -853,7 +853,10 @@ class BundlerManager:
                             f"{self.gas_price_percentage_multiplier}%"
                         )
 
-                        await self.send_bundle(
+                        # The second try's answer is this call's answer:
+                        # without the return a bundle sent on the second try
+                        # was reported as not sent.
+                        return await self.send_bundle(
                             user_operations,
                             mempool_manager,
                             highest_verified_at_block,
